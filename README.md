@@ -1,6 +1,8 @@
 
 # BeautySelectorAddon
 
+[Runtime budgets, regression checks and builds / 运行时预算、回归验证与构建](docs/runtime-performance.md)
+
 ---
 
 this mod export addon:

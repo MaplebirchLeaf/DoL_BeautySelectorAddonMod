@@ -1,6 +1,7 @@
 import type {LogWrapper} from "../../../dist-BeforeSC2/ModLoadController";
 import type {ModUtils} from "../../../dist-BeforeSC2/Utils";
-import {every, isArray} from 'lodash';
+import every from 'lodash/every';
+import isArray from 'lodash/isArray';
 import {ImageRequestCache} from './ImageRequestCache';
 import {isZipFileObj, ZipFile} from "./utils/traverseZipFolder";
 import {openDB as idb_openDB, IDBPDatabase, IDBPTransaction, StoreNames, DBSchema} from 'idb';

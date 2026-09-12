@@ -12,7 +12,11 @@ import type {
     ModInfo,
 } from "../../../dist-BeforeSC2/ModLoader";
 import type {ModZipReader} from "../../../dist-BeforeSC2/ModZipReader";
-import {every, isArray, isFunction, isNil, isString} from 'lodash';
+import every from 'lodash/every';
+import isArray from 'lodash/isArray';
+import isFunction from 'lodash/isFunction';
+import isNil from 'lodash/isNil';
+import isString from 'lodash/isString';
 import {extname} from "./extname";
 import JSON5 from 'json5';
 import {

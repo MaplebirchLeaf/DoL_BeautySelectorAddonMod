@@ -2,7 +2,9 @@ import {
     JSZipObjectLikeReadOnlyInterface,
     JSZipLikeReadOnlyInterface,
 } from '../../../../dist-BeforeSC2/JSZipLikeReadOnlyInterface';
-import {isBoolean, isPlainObject, isString} from 'lodash';
+import isBoolean from 'lodash/isBoolean';
+import isPlainObject from 'lodash/isPlainObject';
+import isString from 'lodash/isString';
 import type {LogWrapper} from "../../../../dist-BeforeSC2/ModLoadController";
 
 export interface ZipFile {
