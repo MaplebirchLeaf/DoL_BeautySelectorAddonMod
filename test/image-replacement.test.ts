@@ -110,3 +110,17 @@ test('a transient IndexedDB failure does not permanently invalidate the getter',
     expect(getter.invalid).toBe(false);
     expect(await getter.getBase64Image()).toBe('recovered');
 });
+
+
+test('reapplying an original path resolves the currently selected pack', async () => {
+    let selected = 'data:PACK_A';
+    const observer = new NodeMutationObserver(async () => selected, {getLogger: () => logger} as never, () => true);
+    const element = new ElementFixture();
+    element.src = 'img.png';
+    await observer.processNodeTag(asElement(element), 'src');
+    expect(element.getAttribute('src')).toBe('data:PACK_A');
+    selected = 'data:PACK_B';
+    element.src = 'img.png';
+    await observer.processNodeTag(asElement(element), 'src');
+    expect(element.getAttribute('src')).toBe('data:PACK_B');
+});

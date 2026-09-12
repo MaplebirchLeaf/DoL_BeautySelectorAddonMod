@@ -113,13 +113,6 @@ export class NodeMutationObserver {
             return Promise.resolve();
         }
         if (previous?.url === value) return previous.task;
-        const original = methods.get(flagAttr);
-        const replaced = methods.get(replacedAttr);
-        if (replaced && (value === original || value === replaced)) {
-            pending.delete(name);
-            write(replaced);
-            return Promise.resolve();
-        }
 
         const generation = this.generation;
         const request: AttributeRequest = {
