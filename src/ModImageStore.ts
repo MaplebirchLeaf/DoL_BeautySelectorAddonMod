@@ -1,6 +1,7 @@
 import type {LogWrapper} from "../../../dist-BeforeSC2/ModLoadController";
 import type {ModUtils} from "../../../dist-BeforeSC2/Utils";
 import {every, isArray} from 'lodash';
+import {ImageRequestCache} from './ImageRequestCache';
 import {isZipFileObj, ZipFile} from "./utils/traverseZipFolder";
 import {openDB as idb_openDB, IDBPDatabase, IDBPTransaction, StoreNames, DBSchema} from 'idb';
 
@@ -259,8 +260,15 @@ export class ModImageStore {
         public gModUtils: ModUtils,
         public logger: LogWrapper,
     ) {
+        const {deviceMemory, hardwareConcurrency} = this.runtimeDeviceProfile();
+        this.imageCache = new ImageRequestCache(
+            (deviceMemory <= 4 ? 8 : 32) * 1024 * 1024,
+            deviceMemory <= 4 || hardwareConcurrency <= 4 ? 2 : 6,
+        );
     }
 
+    private readonly imageCache: ImageRequestCache;
+    private initPromise?: Promise<void>;
     protected dbRef?: IDBPDatabase<ModImageStoreDbSchema>;
     protected isInit = false;
     protected isClose = false;
@@ -270,11 +278,13 @@ export class ModImageStore {
             console.error('[BeautySelectorAddon] iniImageStore: already close');
             throw new Error('[BeautySelectorAddon] iniImageStore: already close');
         }
-        if (!this.isInit) {
+        if (this.isInit) return;
+        if (this.initPromise) return this.initPromise;
+        {
             const loaderKeyConfig = this.gModUtils.getModLoader().getLoaderKeyConfig();
             this.BeautySelectorAddon_dbNameImageStore = loaderKeyConfig.getLoaderKey(this.BeautySelectorAddon_dbNameImageStore, this.BeautySelectorAddon_dbNameImageStore);
 
-            this.dbRef = await idb_openDB<ModImageStoreDbSchema>(
+            this.initPromise = idb_openDB<ModImageStoreDbSchema>(
                 this.BeautySelectorAddon_dbNameImageStore,
                 1,
                 {
@@ -310,18 +320,24 @@ export class ModImageStore {
                         }
                     },
                 },
-            );
+            ).then(database => {
+                this.dbRef = database;
+                this.isInit = true;
+            }).catch(error => {
+                this.initPromise = undefined;
+                throw error;
+            });
         }
-        this.isInit = true;
+        await this.initPromise;
     }
 
     BeautySelectorAddon_dbNameImageStore: string = 'BeautySelectorAddon_dbNameImageStore';
 
     protected runtimeDeviceProfile(): RuntimeDeviceProfile {
-        const navigatorInfo = window.navigator as Navigator & { deviceMemory?: number; };
-        const deviceMemory = navigatorInfo.deviceMemory || 4;
-        const hardwareConcurrency = navigatorInfo.hardwareConcurrency || 4;
-        const userAgent = navigatorInfo.userAgent || '';
+        const navigatorInfo = globalThis.navigator as (Navigator & { deviceMemory?: number }) | undefined;
+        const deviceMemory = navigatorInfo?.deviceMemory || 4;
+        const hardwareConcurrency = navigatorInfo?.hardwareConcurrency || 4;
+        const userAgent = navigatorInfo?.userAgent || '';
         return {
             deviceMemory,
             hardwareConcurrency,
@@ -369,6 +385,7 @@ export class ModImageStore {
 
         const metaKey = `${modName}_${modHashString}_${type}`;
 
+        this.imageCache.clear();
         // Check if already exists
         const existingMeta = await this.dbRef!.get('imageMetadata', metaKey);
         if (existingMeta) {
@@ -385,7 +402,7 @@ export class ModImageStore {
             const transaction = this.dbRef!.transaction('imageStore', 'readwrite');
             try {
                 const store = transaction.objectStore('imageStore');
-                for (const imageRecord of records) await store.put(imageRecord);
+                await Promise.all(records.map(imageRecord => store.put(imageRecord)));
             } finally {
                 await transaction.done;
             }
@@ -418,6 +435,7 @@ export class ModImageStore {
                 metaKey,
             };
             await this.dbRef!.put('imageMetadata', metadataRecord);
+            this.imageCache.clear();
             console.log('[BeautySelectorAddon] Streamed images for mod', [modName, type, imagePaths.length]);
             this.logger.log(`[BeautySelectorAddon] Streamed images for mod [${modName}], type [${type}], count [${imagePaths.length}]`);
         };
@@ -437,9 +455,11 @@ export class ModImageStore {
         }
 
         const imageKey = `${modName}_${modHashString}_${type}_${imagePath}`;
-        const imageRecord = await this.dbRef!.get('imageStore', imageKey);
-        if (!imageRecord?.imageData) return undefined;
-        return blobToDataUrl(imageRecord.imageData);
+        return this.imageCache.get(imageKey, async () => {
+            const imageRecord = await this.dbRef!.get('imageStore', imageKey);
+            if (!imageRecord?.imageData) return undefined;
+            return blobToDataUrl(imageRecord.imageData);
+        });
     }
 
     /**
@@ -462,82 +482,48 @@ export class ModImageStore {
      * Remove all images for a specific mod hash (when mod changes)
      */
     async removeChangedModImages(modName: string, modHashString: string): Promise<void> {
-        try {
-            await this.iniImageStore();
-        } catch (e) {
-            console.error('[BeautySelectorAddon] removeChangedModImages error', [e]);
-            throw e;
-        }
-
-        const transaction = this.dbRef!.transaction(['imageStore', 'imageMetadata'], 'readwrite');
-
-        try {
-            const imageStore = transaction.objectStore('imageStore');
-            const metadataStore = transaction.objectStore('imageMetadata');
-
-            // Remove images with same mod name but different hash
-            for await (const cursor of imageStore.index('by-modName').iterate(modName)) {
-                const image = cursor.value;
-                if (image.modHashString !== modHashString) {
-                    console.log('[BeautySelectorAddon] removeChangedModImages image', [image.imageKey]);
-                    await cursor.delete();
-                }
-            }
-
-            // Remove metadata with same mod name but different hash
-            for await (const cursor of metadataStore.index('by-modName').iterate(modName)) {
-                const meta = cursor.value;
-                if (meta.modHashString !== modHashString) {
-                    console.log('[BeautySelectorAddon] removeChangedModImages metadata', [meta.metaKey]);
-                    await cursor.delete();
-                }
-            }
-        } finally {
-            await transaction.done;
-        }
+        await this.pruneImageGroups(
+            (_name, hash) => hash !== modHashString,
+            IDBKeyRange.bound([modName], [modName, []]),
+        );
     }
 
-    /**
-     * Remove images for mods that no longer exist
-     */
     async removeNotExistModImages(modNameSet: Set<string>): Promise<void> {
-        try {
-            await this.iniImageStore();
-        } catch (e) {
-            console.error('[BeautySelectorAddon] removeNotExistModImages error', [e]);
-            throw e;
-        }
+        await this.pruneImageGroups(name => !modNameSet.has(name));
+    }
 
+    private async pruneImageGroups(remove: (modName: string, hash: string) => boolean, range?: IDBKeyRange) {
+        await this.iniImageStore();
+        this.imageCache.clear();
         const transaction = this.dbRef!.transaction(['imageStore', 'imageMetadata'], 'readwrite');
-
         try {
-            // Remove images for non-existent mods
-            for await (const cursor of transaction.objectStore('imageStore')) {
-                const image = cursor.value;
-                if (!modNameSet.has(image.modName)) {
-                    // console.log('[BeautySelectorAddon] removeNotExistModImages image', [image.imageKey]);
-                    await cursor.delete();
+            const imageStore = transaction.objectStore('imageStore');
+            const groups = imageStore.index('by-modName-modHashString-type');
+            // A key-only cursor visits each group once, including interrupted imports without metadata.
+            for (let group = await groups.openKeyCursor(range, 'nextunique'); group; group = await group.continue()) {
+                const [modName, hash] = group.key;
+                if (!remove(modName, hash)) continue;
+                for (let image = await groups.openKeyCursor(IDBKeyRange.only(group.key)); image; image = await image.continue()) {
+                    await imageStore.delete(image.primaryKey);
                 }
             }
-
-            // Remove metadata for non-existent mods
-            for await (const cursor of transaction.objectStore('imageMetadata')) {
-                const meta = cursor.value;
-                if (!modNameSet.has(meta.modName)) {
-                    console.log('[BeautySelectorAddon] removeNotExistModImages metadata', [meta.metaKey]);
-                    await cursor.delete();
-                }
+            const metadata = transaction.objectStore('imageMetadata');
+            const index = metadata.index('by-modName-modHashString-type');
+            for (let item = await index.openKeyCursor(range); item; item = await item.continue()) {
+                const [modName, hash] = item.key;
+                if (remove(modName, hash)) await metadata.delete(item.primaryKey);
             }
         } finally {
             await transaction.done;
+            this.imageCache.clear();
         }
     }
 
     close() {
-        // this.dbRef?.close();
-        // this.isInit = false;
-        // this.isClose = true;
-        // this.dbRef = undefined;
+        this.imageCache.clear();
+        this.dbRef?.close();
+        this.dbRef = undefined;
+        this.isInit = false;
+        this.isClose = true;
     }
-
 }
