@@ -124,3 +124,65 @@ test('reapplying an original path resolves the currently selected pack', async (
     await observer.processNodeTag(asElement(element), 'src');
     expect(element.getAttribute('src')).toBe('data:PACK_B');
 });
+
+
+class CreateElementObserver extends NodeMutationObserver {
+    installCreateElementHook() { this.hookCreateElement(); }
+}
+
+function installFactory(factory: (...args: unknown[]) => unknown, namespaceFactory = () => ({})) {
+    Object.assign(globalThis, {document: {createElement: factory, createElementNS: namespaceFactory}});
+    const observer = new CreateElementObserver(async () => undefined, {getLogger: () => logger} as never);
+    observer.installCreateElementHook();
+    return document.createElement as (...args: unknown[]) => ElementFixture;
+}
+
+test('createElement forwards undefined and null without calling string methods on the input', () => {
+    const calls: unknown[][] = [];
+    const create = installFactory((...args) => {
+        calls.push(args);
+        return {tagName: String(args[0]).toUpperCase()};
+    });
+    expect(create(undefined).tagName).toBe('UNDEFINED');
+    expect(create(null).tagName).toBe('NULL');
+    expect(calls).toEqual([[undefined], [null]]);
+});
+
+test('createElement uses the native result and preserves a single DOMString coercion', () => {
+    let conversions = 0;
+    const tag = {toString() { conversions++; return 'IMG'; }};
+    const element = new ElementFixture();
+    const create = installFactory(value => {
+        expect(String(value)).toBe('IMG');
+        return element;
+    });
+    expect(create(tag)).toBe(element);
+    expect(conversions).toBe(1);
+});
+
+test('createElement preserves native argument count, options and errors', () => {
+    const expectedError = new TypeError('native argument error');
+    const calls: unknown[][] = [];
+    const create = installFactory((...args) => {
+        calls.push(args);
+        if (args.length === 0 || args[0] === 'invalid name') throw expectedError;
+        return {tagName: 'DIV'};
+    });
+    expect(() => create()).toThrow(expectedError);
+    expect(() => create('invalid name')).toThrow(expectedError);
+    const options = {is: 'custom-element'};
+    create('div', options);
+    expect(calls).toEqual([[], ['invalid name'], ['div', options]]);
+    expect(calls[2][1]).toBe(options);
+});
+
+test('the createElement hook leaves namespaced element creation with the native API', () => {
+    const svg = {tagName: 'svg:image', namespaceURI: 'http://www.w3.org/2000/svg'};
+    const namespaceFactory = (...args: unknown[]) => {
+        expect(args).toEqual(['http://www.w3.org/2000/svg', 'svg:image']);
+        return svg;
+    };
+    installFactory(() => ({tagName: 'DIV'}), namespaceFactory);
+    expect(document.createElementNS).toBe(namespaceFactory);
+    expect(document.createElementNS('http://www.w3.org/2000/svg', 'svg:image')).toBe(svg as never);
+});

@@ -40,7 +40,7 @@ Measured against `d1fb748`, with 200 cached images and 100 simultaneous requests
 | IndexedDB image reads | 100 | 1 |
 | Blob-to-data-URL conversions | 100 | 1 |
 | Image records returned by warm cleanup value cursors | 300 | 0 |
-| Runtime JavaScript bundle bytes | 1,963,137 | 99,147 |
+| Runtime JavaScript bundle bytes | 1,963,137 | 99,157 |
 
 Warm cleanup here means one unchanged-mod cleanup followed by one unchanged installed-mod cleanup. It still reads group index keys. The bundle comparison uses the previous default development build versus the new default production build, with only the Lodash functions used by BSA imported. These numbers are fixture/build measurements; phone and desktop responsiveness still require browser/device profiling.
 

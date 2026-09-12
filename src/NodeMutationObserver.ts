@@ -230,9 +230,10 @@ export class NodeMutationObserver {
     }
 
     protected hookCreateElement() {
-        document.createElement = ((tagName: string, options?: ElementCreationOptions) => {
-            const element = this.originalCreateElement(tagName, options);
-            this.injectInterceptors(element, tagName.toLowerCase());
+        document.createElement = ((...args: Parameters<Document['createElement']>) => {
+            const element = this.originalCreateElement(...args);
+            // Native DOMString coercion accepts values such as undefined; never coerce the argument twice.
+            this.injectInterceptors(element, element.tagName.toLowerCase());
             return element;
         }) as typeof document.createElement;
     }
