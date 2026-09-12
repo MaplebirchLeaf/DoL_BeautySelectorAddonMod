@@ -77,7 +77,6 @@ export class BeautySelectorAddonImgGetterIndexedDB implements IModImgGetter {
                 return undefined;
             }
         } catch (error) {
-            this.invalid = true;
             console.error(`[BeautySelectorAddon] BeautySelectorAddonImgGetterIndexedDB getBase64Image() error: ${this.imgPath} in ${this.modName}`, error);
             this.logger.error(`[BeautySelectorAddon] BeautySelectorAddonImgGetterIndexedDB getBase64Image() error: ${this.imgPath} in ${this.modName}`);
             return undefined;
@@ -704,11 +703,13 @@ export class BeautySelectorAddon implements AddonPluginHookPointEx, BeautySelect
             if (n) {
                 try {
                     // this may throw error
-                    return await n.getter.getBase64Image();
+                    if (n.getter.invalid) continue;
+                    const image = await n.getter.getBase64Image();
+                    if (image) return image;
                 } catch (e: Error | any) {
                     console.error('[BeautySelectorAddon] imageGetter error', [src, type, e]);
                     this.logger.error(`[BeautySelectorAddon] imageGetter error: src[${src}] type[${type}] e[${e?.message ? e.message : e}]`);
-                    return undefined;
+                    // Try the next enabled image pack.
                 }
             }
         }
