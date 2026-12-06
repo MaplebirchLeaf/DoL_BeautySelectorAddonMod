@@ -1,20 +1,28 @@
-# Runtime and development
+# 运行时与构建 / Runtime and development
 
-BSA stores image blobs in IndexedDB and reads them when an image is requested. Repeated requests for the same image share one read and conversion. The in-memory data URL cache uses an 8 MiB budget on devices reporting at most 4 GiB memory (including an unknown-memory fallback), and 32 MiB otherwise. Reads and conversions run at most two at once on devices reporting at most 4 GiB memory or four CPU threads, and six otherwise. The byte budget conservatively counts UTF-16 strings, including cache keys; it does not include browser-decoded images or DOM-held URLs.
+## 图包加载与缓存
 
-Latest `src` writes win, including direct data/blob URLs and attribute removal. A missing preferred image falls through to the next enabled pack; transient read errors remain retryable. Reapplying an original image path resolves the current pack order. Image buffers and request state remain inside BSA instances.
+1. 注册时读取 ZIP 的文件路径或模组的图片列表。
+2. 请求图片时，先检查内存中的 data URL，再按模组名、包内容哈希、美化分类和路径查找 IndexedDB 中的 Blob。
+3. 缓存缺失时从随游戏加载的压缩包解压。图片可立即显示，同时尝试把 Blob 写入 IndexedDB。旧版已保存的 Blob 继续可用。
 
-Startup cleanup uses unique index keys instead of loading every cached image record. It also visits incomplete image groups without metadata, so interrupted imports remain discoverable for retry, upgrades and uninstall cleanup. No database reset is required.
+同图的并发请求共用一次读取和转换。浏览器报告的内存不超过 4 GiB 时，data URL 缓存上限为 8 MiB，其余为 32 MiB。内存未知时按 4 GiB 处理。内存不超过 4 GiB 或 CPU 线程数不超过四时，并发上限为二，其余为六。这是插件保留的字符串预算，按 UTF-16 计入缓存键和 URL；浏览器解码后的图片与 DOM 持有的 URL 另占内存。
 
-BSA 按需读取 IndexedDB 图片，并合并同一图片的并发请求。低内存设备使用 8 MiB 字符串缓存，其他设备使用 32 MiB；图片读取与转换并发为 2 或 6。预算不包含浏览器解码图片及 DOM 持有的 URL。新路径、直接 data/blob URL 和删除属性均可取消旧结果；首选图片不可用时继续尝试下一图包，暂时读取失败可以重试。启动清理只扫描图片分组的索引键，保留中断导入的恢复与清理能力。
+符合大小限制的 JSZip DEFLATE 条目用 WASM 解压并校验字节数和 CRC32。输入和输出区合计约 512 KiB，在第一张符合条件的未缓存图片被请求时分配。其他条目使用压缩包读取器；浏览器限制 WASM 或图片库时，仍能从随游戏提供的压缩包读图。
 
-注册美化图包时只登记图片路径。首屏和游戏后续画面按实际请求读取 IndexedDB，未缓存的图片从随游戏加载的压缩包解压并尝试写入 IndexedDB。包名、内容哈希、分类和图片路径共同标识缓存，已有 Blob 可直接复用。图包可离线使用，图片缓存不可用时仍可从原压缩包解压。
+图片路径变化、直接设置 data/blob URL 或清除属性时，以最新的写入为准。首选图包缺图或暂时不可读时，继续尝试下一启用图包。清理旧包时扫描 IndexedDB 的分组索引键，也覆盖缺少元数据的部分导入。
 
-符合大小限制的 ZIP 条目使用 WASM 解压并检查长度和 CRC32，共用约 512 KiB 的输入和输出区。WASM 实例在第一张符合条件的未缓存图片被请求时初始化。其他条目和无法运行 WASM 的环境继续使用 ZIP 读取器。
+## Pack loading and cache
 
-## Checks and builds
+Registration indexes paths. Each request checks the data URL cache, then retrieves the Blob from IndexedDB using the mod name, archive hash, pack type, and path. A cache miss decodes the image from the bundled archive and attempts to store the Blob. Existing cached Blobs are reused.
 
-Run from this submodule, with ModLoader's declaration and pack tools already built:
+Concurrent requests for the same path share one lookup and conversion. The plugin retains up to 8 MiB of UTF-16 cache keys and data URLs on devices reporting at most 4 GiB of memory or no memory estimate, and up to 32 MiB on others. It runs at most two requests at a time on devices reporting at most 4 GiB of memory or four CPU threads, and six on others. Browser-decoded images and DOM-held URLs use additional memory.
+
+Eligible JSZip DEFLATE entries use WASM with output length and CRC32 checks. The shared input and output buffers total about 512 KiB and are allocated on the first eligible cache miss. The archive reader also supports other entries and environments that restrict WASM or image storage. Latest image writes take precedence, unavailable images fall back to the next enabled pack, and cleanup uses index keys for both complete and interrupted imports.
+
+## 构建与检查 / Build and checks
+
+先构建 ModLoader 的类型声明、打包工具和 ModSubUiAngularJs 的类型声明，再从本仓库根目录执行以下命令。Build those prerequisites in the parent ModLoader checkout before running these commands here.
 
 ```sh
 corepack yarn install --immutable
@@ -25,9 +33,7 @@ corepack yarn run build:webpack
 node ../../dist-insertTools/packModZip.js boot.json
 ```
 
-Webpack defaults to a minified production bundle without source maps. `corepack yarn run webpack:w` selects development mode and external source maps. Type declarations are still emitted during the build. Tests use Bun; `fake-indexeddb` is a development dependency and is not shipped in the mod.
-
-Rust 源码位于 `wasm/image-inflate/`。Webpack 将预编译的 `src/ImageInflate.wasm` 内嵌到插件，解压后双击 HTML 也能使用。修改 Rust 源码后，在本仓库根目录更新 WASM 文件再构建插件。
+Webpack 内嵌已提交的 `src/ImageInflate.wasm`，因此正常构建直接使用该文件。修改 `wasm/image-inflate/` 的 Rust 源码后，重新生成 WASM 再打包。Webpack embeds the checked-in binary. Run Cargo when regenerating it from the Rust source.
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -35,30 +41,15 @@ cargo build --locked --release --target wasm32-unknown-unknown --manifest-path w
 cp .cache/image-inflate/wasm32-unknown-unknown/release/image_inflate.wasm src/ImageInflate.wasm
 ```
 
-## Reproducible comparison
+Webpack 默认输出压缩后的生产包。开发监听可用 `corepack yarn run webpack:w`。Production builds are minified. The watch command uses development mode and external source maps.
+
+## 性能回归 / Performance checks
+
+测试覆盖并发请求合并、已保存图片重用、存储不可用时的离线读取，以及改包和卸载后的缓存清理。测试使用 Bun 和开发依赖 `fake-indexeddb`。The suite checks request coalescing, persistent hits, offline archive reads without image storage, and cleanup after pack updates or removal.
 
 ```sh
 bun run benchmark:images
-# Compare a different historical implementation:
 bun run benchmark:images d1fb748
 ```
 
-The comparison loads historical `ModImageStore.ts` directly from Git, runs both versions against the same fake IndexedDB fixtures and removes its temporary source file. It counts storage/conversion operations, not game frame rate or physical-device latency.
-
-Measured against `d1fb748`, with 200 cached images and 100 simultaneous requests for one image:
-
-| Measurement | Before | After |
-| --- | ---: | ---: |
-| IndexedDB image reads | 100 | 1 |
-| Blob-to-data-URL conversions | 100 | 1 |
-| Image records returned by warm cleanup value cursors | 300 | 0 |
-| Runtime JavaScript bundle bytes | 1,963,137 | 99,157 |
-
-Warm cleanup here means one unchanged-mod cleanup followed by one unchanged installed-mod cleanup. It still reads group index keys. The bundle comparison uses the previous default development build versus the new default production build, with only the Lodash functions used by BSA imported. These numbers are fixture/build measurements; phone and desktop responsiveness still require browser/device profiling.
-
-## 2.100.1
-
-- Fixed stale asynchronous image results, missing-image fallback and retry after transient read failures.
-- Added coalesced reads, bounded image caching and key-only cache cleanup.
-- Preserved current pack selection when an original image path is reused.
-- Reduced the production bundle and removed unused build dependencies.
+对照命令使用指定 Git 提交和当前代码，在同一组 fake IndexedDB 数据上统计读取与转换次数。浅克隆需先取到作为基线的提交。真实整合包的正常与限速启动数据、离线测试条件见 [DoL-Thalia 验证记录](https://github.com/MaplebirchLeaf/DoL-Thalia/blob/main/docs/runtime-verification.md)。The fixture benchmark compares storage operations. The linked DoL-Thalia report covers actual browser startup, offline playback checks, and the mobile emulation setup.

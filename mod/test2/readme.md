@@ -1,53 +1,7 @@
+# 类型 2A 范例
 
-# 这是 type2 的范例
+[boot.json](boot.json) 定义了 TypeB 和 TypeC 两套美化，并通过 `additionDir` 把它们的目录打包。
 
-`boot.json` 文件
-```json lines
-{
-  "additionDir": [
-    "TypeB",  // 打包 TypeB 目录下的所有文件
-    "TypeC"
-  ],
-  "addonPlugin": [
-    {
-      "modName": "BeautySelectorAddon",
-      "addonName": "BeautySelectorAddon",
-      "modVersion": "^2.0.0",
-      "params": {
-        "types": [
-          {     //  这是一个美化类型
-            "type": "TypeB",
-            // 设置美化的根文件夹下的图片列表文件，这里的路径是相对于 boot.json 的路径。
-            // 这里写`TypeB/files.json`，也就意味着这个文件在`TypeB`文件夹下，并且这个`files.json`中列出的文件全都是相对于`TypeB`文件夹的路径（而不是相对于boot.json的路径）
-            "imgFileListFile": "TypeB/files.json"
-          },
-          {     //  这是另一个美化类型
-            "type": "TypeC",
-            "imgFileListFile": "TypeC/files.json"
-          }
-        ]
-      }
-    }
-  ],
-  "dependenceInfo": [
-    {
-      "modName": "BeautySelectorAddon",
-      "version": "^2.0.0"
-    }
-  ]
-}
-```
+[TypeB/files.json](TypeB/files.json) 与 [TypeC/files.json](TypeC/files.json) 各自列出游戏的图片路径。打包时把素材放在列表文件旁。例如，TypeC 列表中的 `img/body/tan/under_upper/bikini/0.png` 对应 ZIP 内的 `TypeC/img/body/tan/under_upper/bikini/0.png`。
 
-
-
-以下是其中一个美化的根文件列表json文件（以`TypeC/files.json`举例）：
-
-```json lines
-[
-  // 以下是图片文件的路径，这个路径是相对于当前json文件所在文件夹的路径，而不是boot.json的路径
-  // 例如这个`img/aaa/bbb/ccc/0.png` ， 实际上在zip文件中，因为这个json文件在`TypeC`文件夹下，所以这个图片的路径是`TypeC/img/aaa/bbb/ccc/0.png`
-  "img/body/tan/under_upper/bikini/0.png",
-  // ...... 其他图片
-]
-```
-
+给目录补齐列表中的素材后即可打包。注册只会索引已有图片，实际显示时再按需读取。 [其余配置模式](../../README.md#配置模式)
