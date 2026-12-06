@@ -73,6 +73,11 @@ export interface ModImageStoreDbSchema extends DBSchema {
 
 type ImageStoreRecord = ModImageStoreDbSchema['imageStore']['value'];
 
+export interface ImageSource {
+    realPath: string;
+    read: () => Promise<Blob | undefined>;
+}
+
 interface RuntimeDeviceProfile {
     deviceMemory: number;
     hardwareConcurrency: number;
@@ -269,6 +274,8 @@ export class ModImageStore {
     }
 
     private readonly imageCache: ImageRequestCache;
+    private cacheGeneration = 0;
+    private warnedAboutStorage = false;
     private initPromise?: Promise<void>;
     protected dbRef?: IDBPDatabase<ModImageStoreDbSchema>;
     protected isInit = false;
@@ -447,20 +454,36 @@ export class ModImageStore {
     /**
      * Get image data by path
      */
-    async getImage(modName: string, modHashString: string, type: string, imagePath: string): Promise<string | undefined> {
-        try {
-            await this.iniImageStore();
-        } catch (e) {
-            console.error('[BeautySelectorAddon] getImage error', [e]);
-            throw e;
-        }
-
+    async getImage(modName: string, modHashString: string, type: string, imagePath: string, source?: ImageSource): Promise<string | undefined> {
         const imageKey = `${modName}_${modHashString}_${type}_${imagePath}`;
         return this.imageCache.get(imageKey, async () => {
-            const imageRecord = await this.dbRef!.get('imageStore', imageKey);
-            if (!imageRecord?.imageData) return undefined;
-            return blobToDataUrl(imageRecord.imageData);
+            const generation = this.cacheGeneration;
+            let db: IDBPDatabase<ModImageStoreDbSchema> | undefined;
+            try {
+                await this.iniImageStore();
+                db = this.dbRef;
+                const record = await db?.get('imageStore', imageKey);
+                if (record?.imageData) return blobToDataUrl(record.imageData);
+            } catch (error) {
+                if (!source) throw error;
+                this.warnAboutStorage(error);
+            }
+
+            const blob = await source?.read();
+            if (!blob || !source) return undefined;
+            if (db && generation === this.cacheGeneration) {
+                void db.put('imageStore', {
+                    modName, modHashString, type, imagePath, imageKey, realPath: source.realPath, imageData: blob,
+                }).catch(error => this.warnAboutStorage(error));
+            }
+            return blobToDataUrl(blob);
         });
+    }
+
+    private warnAboutStorage(error: unknown) {
+        if (this.warnedAboutStorage) return;
+        this.warnedAboutStorage = true;
+        this.logger.warn(`[BeautySelectorAddon] Image storage unavailable: ${String(error)}`);
     }
 
     /**
@@ -486,15 +509,16 @@ export class ModImageStore {
         await this.pruneImageGroups(
             (_name, hash) => hash !== modHashString,
             IDBKeyRange.bound([modName], [modName, []]),
-        );
+        ).catch(error => this.warnAboutStorage(error));
     }
 
     async removeNotExistModImages(modNameSet: Set<string>): Promise<void> {
-        await this.pruneImageGroups(name => !modNameSet.has(name));
+        await this.pruneImageGroups(name => !modNameSet.has(name)).catch(error => this.warnAboutStorage(error));
     }
 
     private async pruneImageGroups(remove: (modName: string, hash: string) => boolean, range?: IDBKeyRange) {
         await this.iniImageStore();
+        this.cacheGeneration++;
         this.imageCache.clear();
         const transaction = this.dbRef!.transaction(['imageStore', 'imageMetadata'], 'readwrite');
         try {
@@ -516,11 +540,13 @@ export class ModImageStore {
             }
         } finally {
             await transaction.done;
+            this.cacheGeneration++;
             this.imageCache.clear();
         }
     }
 
     close() {
+        this.cacheGeneration++;
         this.imageCache.clear();
         this.dbRef?.close();
         this.dbRef = undefined;

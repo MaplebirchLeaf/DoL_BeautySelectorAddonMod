@@ -4,7 +4,6 @@ import type {SC2DataManager} from "../../../dist-BeforeSC2/SC2DataManager";
 import type {ModUtils} from "../../../dist-BeforeSC2/Utils";
 import type {
     JSZipLikeReadOnlyInterface,
-    JSZipObjectLikeReadOnlyInterface,
 } from "../../../dist-BeforeSC2/JSZipLikeReadOnlyInterface";
 import type {
     IModImgGetter,
@@ -28,15 +27,15 @@ import {
     TypeOrderItem,
 } from "./BeautySelectorAddonType";
 import {BeautySelectorAddonInterface} from "./BeautySelectorAddonInterface";
-import {traverseZipFolder, isImageFile} from "./utils/traverseZipFolder";
+import {isImageFile} from "./utils/traverseZipFolder";
 import type {
     ModSubUiAngularJsModeExportInterface
 } from "../../ModSubUiAngularJs/dist-ts/ModSubUiAngularJsModeExportInterface";
 import {StringTable} from "./GUI_StringTable/StringTable";
-import {CachedFileList, ModImageStore} from "./ModImageStore";
+import {ModImageStore} from "./ModImageStore";
 import {CssReplacer} from "./CssReplacer";
 import {NodeMutationObserver} from "./NodeMutationObserver";
-import {ImageInflater, IMAGE_BATCH_SIZE} from "./ImageInflater";
+import {ImageInflater} from "./ImageInflater";
 
 export function imgWrapBase64Url(fileName: string, base64: string) {
     let ext = extname(fileName);
@@ -55,14 +54,15 @@ export class BeautySelectorAddonImgGetterIndexedDB implements IModImgGetter {
         public imgPath: string,
         public imageStore: ModImageStore,
         public logger: LogWrapper,
+        private readonly readArchive?: (path: string) => Promise<Blob | undefined>,
+        private readonly realPath = imgPath,
     ) {
     }
 
     invalid: boolean = false;
 
     async forceCache() {
-        // No-op for IndexedDB version since data is already cached
-        // this.imgCache = await this.getBase64Image();
+        // Image reads are coalesced and cached when the image is requested.
     }
 
     async getBase64Image() {
@@ -72,7 +72,9 @@ export class BeautySelectorAddonImgGetterIndexedDB implements IModImgGetter {
         }
 
         try {
-            const imageData = await this.imageStore.getImage(this.modName, this.modHashString, this.type, this.imgPath);
+            const read = this.readArchive;
+            const source = read && {realPath: this.realPath, read: () => read(this.realPath)};
+            const imageData = await this.imageStore.getImage(this.modName, this.modHashString, this.type, this.imgPath, source);
             if (imageData) {
                 return imageData;
             } else {
@@ -147,7 +149,7 @@ export function getDirFromPath(path: string) {
 
 export class BeautySelectorAddon implements AddonPluginHookPointEx, BeautySelectorAddonInterface {
     private logger: LogWrapper;
-    private inflater?: Promise<ImageInflater | undefined>;
+    private readonly inflater = new ImageInflater();
 
     constructor(
         public gSC2DataManager: SC2DataManager,
@@ -172,7 +174,6 @@ export class BeautySelectorAddon implements AddonPluginHookPointEx, BeautySelect
             }
         );
         this.IdbKeyValRef = this.gModUtils.getIdbKeyValRef();
-        this.cachedFileList = new CachedFileList(this.gModUtils, this.logger);
         this.imageStore = new ModImageStore(this.gModUtils, this.logger);
         this.cssReplacer = new CssReplacer(window, gSC2DataManager, gModUtils);
         this.nodeMutationObserver = new NodeMutationObserver(this.imageGetter.bind(this), gModUtils, this.checkImageExist.bind(this));
@@ -198,12 +199,10 @@ export class BeautySelectorAddon implements AddonPluginHookPointEx, BeautySelect
         }
     }
 
-    protected cachedFileList: CachedFileList;
     protected imageStore: ModImageStore;
     protected cssReplacer: CssReplacer;
     protected nodeMutationObserver: NodeMutationObserver;
     protected typeOrderSubUi?: TypeOrderSubUi;
-    protected imageStoreYieldCount = 0;
     protected sideHooker: {
         hookName: string;
         imageLoader: (
@@ -225,13 +224,6 @@ export class BeautySelectorAddon implements AddonPluginHookPointEx, BeautySelect
             ['ImageLoaderHook2BeautySelectorAddon', 'ImageLoaderHook2BeautySelectorAddon'],
         ];
         for (const [modName, addonName] of list) addonPluginManager.registerAddonPlugin(modName, addonName, this);
-    }
-
-    protected async waitImageStoreTurn() {
-        this.imageStoreYieldCount++;
-        if ((this.imageStoreYieldCount % 16) === 0) {
-            await new Promise(resolve => setTimeout(resolve, 0));
-        }
     }
 
     public addSideHooker(hooker: BeautySelectorAddon['sideHooker'][number]) {
@@ -261,30 +253,48 @@ export class BeautySelectorAddon implements AddonPluginHookPointEx, BeautySelect
         return 'image/png';
     }
 
-    protected withImageMimeType(imagePath: string, imageData: Blob) {
-        const mimeType = this.getImageMimeType(imagePath);
-        if (imageData.type === mimeType) return imageData;
-        return new Blob([imageData], {type: mimeType});
-    }
-
-    protected async storeZipImageToIndexDB(
-        streaming: Awaited<ReturnType<ModImageStore['initStreamingStorage']>>,
-        imagePath: string,
-        realPath: string,
-        imageFile: JSZipObjectLikeReadOnlyInterface,
-    ) {
-        const imageData = this.withImageMimeType(realPath, await imageFile.async('blob'));
-        await streaming.storeImage(imagePath, realPath, imageData);
-        await this.waitImageStoreTurn();
+    private zipImages(
+        zip: JSZipLikeReadOnlyInterface, modName: string, hash: string, type: string,
+        prefix: string, paths?: readonly string[],
+    ): Map<string, ModImgEx> {
+        const images = new Map<string, ModImgEx>();
+        const read = async (realPath: string) => {
+            const file = zip.file(realPath);
+            if (!file) return undefined;
+            const mime = this.getImageMimeType(realPath);
+            const decoded = await this.inflater.decode(file, mime);
+            if (decoded) return decoded;
+            const blob = await file.async('blob');
+            return blob.type === mime ? blob : new Blob([blob], {type: mime});
+        };
+        const add = (path: string, realPath: string) => {
+            images.set(path, {
+                path,
+                realPath: path,
+                getter: new BeautySelectorAddonImgGetterIndexedDB(modName, hash, type, path, this.imageStore, this.logger, read, realPath),
+            });
+        };
+        if (paths) {
+            for (const path of paths) {
+                const realPath = prefix + path;
+                if (isImageFile(realPath) && zip.file(realPath)) add(path, realPath);
+            }
+        } else {
+            const files = zip.files;
+            for (const realPath of Object.keys(files)) {
+                if (realPath.startsWith(prefix) && !files[realPath].dir && isImageFile(realPath)) {
+                    add(realPath.slice(prefix.length), realPath);
+                }
+            }
+        }
+        return images;
     }
 
     async onModLoaderLoadEnd() {
         if (!this.typeOrderUsed) this.typeOrderUsed = this.typeOrder;
         await this.loadSavedOrder();
         await this.typeOrderSubUi?.init();
-        await this.cachedFileList.removeNotExistMod(this.registerModNameSet);
         await this.imageStore.removeNotExistModImages(this.registerModNameSet);
-        this.cachedFileList.close();
         // this.imageStore.close();
         console.log('[BeautySelectorAddon] all ok');
         this.logger.log('[BeautySelectorAddon] all ok');
@@ -344,7 +354,6 @@ export class BeautySelectorAddon implements AddonPluginHookPointEx, BeautySelect
         const modName = mod.name;
         const modHash = modZip.modZipReaderHash;
         this.registerModNameSet.add(modName);
-        await this.cachedFileList.removeChangedModFileByHash(modName, modHash.toString());
         await this.imageStore.removeChangedModImages(modName, modHash.toString());
 
         if (isParamsType0(ad.params)) {
@@ -401,51 +410,7 @@ export class BeautySelectorAddon implements AddonPluginHookPointEx, BeautySelect
                 return;
             }
 
-            // Check if images are already stored in IndexedDB
-            const hasStoredImages = await this.imageStore.hasStoredImages(modName, modHash.toString(), type);
-
-            if (!hasStoredImages) {
-                // Initialize streaming storage for efficient memory usage
-                const streaming = await this.imageStore.initStreamingStorage(modName, modHash.toString(), type);
-
-                try {
-                    // Process images one by one to minimize memory usage
-                    for (const imagePath of params.imgFileList) {
-                        if (isImageFile(imagePath)) {
-                            const imageFile = modZip.zip.file(imagePath);
-                            if (imageFile) {
-                                try {
-                                    await this.storeZipImageToIndexDB(streaming, imagePath, imagePath, imageFile);
-                                } catch (error) {
-                                    console.warn(`[BeautySelectorAddon] Failed to process image: ${imagePath}`, error);
-                                }
-                            }
-                        }
-                    }
-
-                    // Finalize streaming storage
-                    await streaming.finalize();
-                    console.log('[BeautySelectorAddon] streamed images to IndexedDB (Type1)', [modName, type, streaming.imagePaths.length]);
-
-                } catch (error) {
-                    console.error('[BeautySelectorAddon] Error during streaming image processing (Type1)', error);
-                    throw error;
-                }
-            }
-
-            // Get image paths from IndexedDB
-            const imagePaths = await this.imageStore.getImagePaths(modName, modHash.toString(), type);
-
-            const imgList = new Map<string, ModImgEx>();
-            if (imagePaths) {
-                for (const imagePath of imagePaths) {
-                    imgList.set(imagePath, {
-                        path: imagePath,
-                        realPath: imagePath, // Not needed for IndexedDB version
-                        getter: new BeautySelectorAddonImgGetterIndexedDB(modName, modHash.toString(), type, imagePath, this.imageStore, this.logger),
-                    });
-                }
-            }
+            const imgList = this.zipImages(modZip.zip, modName, modHash.toString(), type, '', params.imgFileList);
 
             const BS = {
                 name: addonName,
@@ -489,168 +454,35 @@ export class BeautySelectorAddon implements AddonPluginHookPointEx, BeautySelect
                     this.logger.error(`[BeautySelectorAddon] registerMod: modName[${mod.name}] type[${type}] already exist in otherModeName[${existType.modRef.name}]. this type will not be add.`);
                     continue;
                 }
+                let imgList: Map<string, ModImgEx>;
                 if (isParamsType2AItem(L)) {
-                    // Check if images are already stored in IndexedDB
-                    const hasStoredImages = await this.imageStore.hasStoredImages(modName, modHash.toString(), type);
-
-                    if (!hasStoredImages) {
-                        const imgFileListFile = await modZip.zip.file(L.imgFileListFile)?.async('string');
-                        if (!imgFileListFile) {
-                            console.error(`[BeautySelectorAddon] registerMod: imgFileListFile not found.`, [addonName, mod.name, mod, modZip, type, L]);
-                            this.logger.error(`[BeautySelectorAddon] registerMod: modName[${mod.name}] type[${type}] imgFileListFile[${L.imgFileListFile}] not found. this type will not be add.`);
-                            continue;
-                        }
-                        let imgFileList: string[] = [];
-                        try {
-                            imgFileList = JSON5.parse(imgFileListFile);
-                            if (!(isArray(imgFileList) && every(imgFileList, isString))) {
-                                console.error(`[BeautySelectorAddon] registerMod: imgFileListFile is not a string array.`, [addonName, mod.name, mod, modZip, type, L]);
-                                this.logger.error(`[BeautySelectorAddon] registerMod: modName[${mod.name}] type[${type}] imgFileListFile is not a string array. this type will not be add.`);
-                                continue;
-                            }
-                        } catch (e: Error | any) {
-                            console.error(`[BeautySelectorAddon] registerMod: imgFileListFile is not a valid json.`, [addonName, mod.name, mod, modZip, type, L]);
-                            this.logger.error(`[BeautySelectorAddon] registerMod: modName[${mod.name}] type[${type}] imgFileListFile is not a valid json. this type will not be add.`);
-                            continue;
-                        }
-
-                        // Initialize streaming storage for efficient memory usage
-                        const streaming = await this.imageStore.initStreamingStorage(modName, modHash.toString(), type);
-
-                        try {
-                            // Process images one by one to minimize memory usage
-                            const dirP = getDirFromPath(L.imgFileListFile);
-
-                            for (const imagePath of imgFileList) {
-                                const realPath = dirP + imagePath;
-                                if (isImageFile(realPath)) {
-                                    const imageFile = modZip.zip.file(realPath);
-                                    if (imageFile) {
-                                        try {
-                                            await this.storeZipImageToIndexDB(streaming, imagePath, realPath, imageFile);
-                                        } catch (error) {
-                                            console.warn(`[BeautySelectorAddon] Failed to process image: ${realPath}`, error);
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Finalize streaming storage
-                            await streaming.finalize();
-                            console.log('[BeautySelectorAddon] streamed images to IndexedDB (Type2A)', [modName, type, streaming.imagePaths.length]);
-
-                        } catch (error) {
-                            console.error('[BeautySelectorAddon] Error during streaming image processing (Type2A)', error);
-                            throw error;
-                        }
+                    const file = await modZip.zip.file(L.imgFileListFile)?.async('string');
+                    if (!file) {
+                        this.logger.error(`[BeautySelectorAddon] Missing image list [${modName}] [${type}] [${L.imgFileListFile}]`);
+                        continue;
                     }
-
-                    // Get image paths from IndexedDB
-                    const imagePaths = await this.imageStore.getImagePaths(modName, modHash.toString(), type);
-
-                    const imgList = new Map<string, ModImgEx>();
-                    if (imagePaths) {
-                        for (const imagePath of imagePaths) {
-                            imgList.set(imagePath, {
-                                path: imagePath,
-                                realPath: imagePath, // Not needed for IndexedDB version
-                                getter: new BeautySelectorAddonImgGetterIndexedDB(modName, modHash.toString(), type, imagePath, this.imageStore, this.logger),
-                            });
-                        }
+                    let paths: unknown;
+                    try {
+                        paths = JSON5.parse(file);
+                    } catch (error) {
+                        this.logger.error(`[BeautySelectorAddon] Invalid image list [${modName}] [${type}]: ${String(error)}`);
+                        continue;
                     }
-
-                    BS.typeImg.set(type, imgList);
-                    BS.type.push(type);
-
-                    this.typeOrder.push({
-                        type: type,
-                        modRef: BS,
-                        imgListRef: imgList,
-                    });
-                    this.table.set(type, BS);
+                    if (!isArray(paths) || !every(paths, isString)) {
+                        this.logger.error(`[BeautySelectorAddon] Image list must contain only paths [${modName}] [${type}]`);
+                        continue;
+                    }
+                    imgList = this.zipImages(modZip.zip, modName, modHash.toString(), type, getDirFromPath(L.imgFileListFile), paths);
                 } else if (isParamsType2BItem(L)) {
-                    // Check if images are already stored in IndexedDB
-                    const hasStoredImages = await this.imageStore.hasStoredImages(modName, modHash.toString(), type);
-
-                    if (!hasStoredImages) {
-                        // Initialize streaming storage for this mod type
-                        const streaming = await this.imageStore.initStreamingStorage(modName, modHash.toString(), type);
-
-                        try {
-                            const inflater = await (this.inflater ??= ImageInflater.load());
-                            const decodedBefore = inflater?.decoded ?? 0;
-                            const pending: {path: string; realPath: string; file: JSZipObjectLikeReadOnlyInterface; mime: string}[] = [];
-                            const flush = async () => {
-                                if (!pending.length) return;
-                                const blobs = inflater?.decode(pending);
-                                for (const [index, image] of pending.entries()) {
-                                    try {
-                                        const blob = blobs?.[index] ?? this.withImageMimeType(image.realPath, await image.file.async('blob'));
-                                        await streaming.storeImage(image.path, image.realPath, blob);
-                                    } catch (error) {
-                                        console.warn(`[BeautySelectorAddon] Failed to process image: ${image.realPath}`, error);
-                                    }
-                                }
-                                pending.length = 0;
-                                await new Promise<void>(resolve => setTimeout(resolve, 0));
-                            };
-                            const fileList = await traverseZipFolder(modZip.zip, L.imgDir, this.logger, {
-                                progressPercentStep: 10,
-                                onImageFound: async ({pathInZip, pathInSpecialFolder, file}) => {
-                                    pending.push({path: pathInSpecialFolder!, realPath: pathInZip, file, mime: this.getImageMimeType(pathInZip)});
-                                    if (pending.length >= IMAGE_BATCH_SIZE) await flush();
-                                },
-                                progressCallback: async (processedCount, totalCount) => {
-                                    this.logger.log(`[BeautySelectorAddon] Cache file to IndexDB [${modName}] ...... [${processedCount}/${totalCount}]`);
-                                    console.log(`[BeautySelectorAddon] Cache file to IndexDB [${processedCount}/${totalCount}]`, [modName, modHash, type]);
-                                },
-                            });
-
-                            console.log('[BeautySelectorAddon] fileList from streaming traverseZipFolder', [modName, modHash, type, fileList.length]);
-                            this.logger.log(`[BeautySelectorAddon] fileList from streaming traverseZipFolder [${modName}] type[${type}] count[${fileList.length}]`);
-
-
-                            await flush();
-                            await streaming.finalize();
-                            if (inflater && inflater.decoded > decodedBefore) {
-                                this.logger.log(`[BeautySelectorAddon] WASM image batch [${modName}] [${inflater.decoded - decodedBefore}]`);
-                            }
-
-                            // Also cache file list for compatibility
-                            await this.cachedFileList.writeCachedFileList(modName, modHash.toString(), type, fileList.filter(T => T.isFile));
-                        } catch (error) {
-                            console.error('[BeautySelectorAddon] Error during streaming image processing', error);
-                            throw error;
-                        }
-                    }
-
-                    // Get image paths from IndexedDB
-                    const imagePaths = await this.imageStore.getImagePaths(modName, modHash.toString(), type);
-
-                    const imgList = new Map<string, ModImgEx>();
-                    if (imagePaths) {
-                        for (const imagePath of imagePaths) {
-                            imgList.set(imagePath, {
-                                path: imagePath,
-                                realPath: imagePath, // Not needed for IndexedDB version
-                                getter: new BeautySelectorAddonImgGetterIndexedDB(modName, modHash.toString(), type, imagePath, this.imageStore, this.logger),
-                            });
-                        }
-                    }
-
-                    BS.typeImg.set(type, imgList);
-                    BS.type.push(type);
-
-                    this.typeOrder.push({
-                        type: type,
-                        modRef: BS,
-                        imgListRef: imgList,
-                    });
-                    this.table.set(type, BS);
+                    const dir = L.imgDir.endsWith('/') ? L.imgDir : L.imgDir + '/';
+                    imgList = this.zipImages(modZip.zip, modName, modHash.toString(), type, dir);
                 } else {
-                    // never go here
-                    throw new Error(`[BeautySelectorAddon] registerMod: invalid type. [${addonName}] [${mod.name}] [${type}]. never go there.`);
+                    throw new Error(`[BeautySelectorAddon] Invalid type [${modName}] [${type}]`);
                 }
+                BS.typeImg.set(type, imgList);
+                BS.type.push(type);
+                this.typeOrder.push({type, modRef: BS, imgListRef: imgList});
+                this.table.set(type, BS);
             }
         } else {
             console.error(`[BeautySelectorAddon] registerMod: invalid params`, [addonName, mod.name, mod, modZip]);

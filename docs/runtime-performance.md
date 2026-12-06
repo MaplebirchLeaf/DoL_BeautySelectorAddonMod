@@ -8,7 +8,9 @@ Startup cleanup uses unique index keys instead of loading every cached image rec
 
 BSA 按需读取 IndexedDB 图片，并合并同一图片的并发请求。低内存设备使用 8 MiB 字符串缓存，其他设备使用 32 MiB；图片读取与转换并发为 2 或 6。预算不包含浏览器解码图片及 DOM 持有的 URL。新路径、直接 data/blob URL 和删除属性均可取消旧结果；首选图片不可用时继续尝试下一图包，暂时读取失败可以重试。启动清理只扫描图片分组的索引键，保留中断导入的恢复与清理能力。
 
-首次打开或图包版本变化时，目录型 ZIP 图包每批最多用 WebAssembly 解压 64 张小图，并核对解压后的字节数和 CRC32。其他条目以及无法运行 WASM 的环境继续使用现有的 ZIP 读取器。图包缓存命中时直接读取 IndexedDB，跳过 WASM 初始化和解压。
+注册美化图包时只登记图片路径。首屏和游戏后续画面按实际请求读取 IndexedDB，未缓存的图片从随游戏加载的压缩包解压并尝试写入 IndexedDB。包名、内容哈希、分类和图片路径共同标识缓存，已有 Blob 可直接复用。图包可离线使用，图片缓存不可用时仍可从原压缩包解压。
+
+符合大小限制的 ZIP 条目使用 WASM 解压并检查长度和 CRC32，共用约 512 KiB 的输入和输出区。WASM 实例在第一张符合条件的未缓存图片被请求时初始化。其他条目和无法运行 WASM 的环境继续使用 ZIP 读取器。
 
 ## Checks and builds
 

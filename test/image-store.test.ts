@@ -28,7 +28,7 @@ beforeEach(() => {
 afterEach(() => { for (const spy of spies.splice(0)) spy.mockRestore(); for (const store of stores.splice(0)) store.close(); });
 function createStore() {
     const store = new StoreFixture({getModLoader: () => ({getLoaderKeyConfig: () => ({getLoaderKey: (key: string) => key})})} as never,
-        {log() {}, error() {}} as never);
+        {log() {}, error() {}, warn() {}} as never);
     stores.push(store);
     return store;
 }
@@ -48,6 +48,39 @@ test('100 concurrent image requests perform one IndexedDB read and one conversio
     expect(conversions).toBe(1);
     await store.getImage('pack', 'current', 'skin', '0.png');
     expect(get.mock.calls).toHaveLength(1);
+});
+
+test('an archive image is decoded once on demand and reused after reopening', async () => {
+    const store = createStore();
+    let reads = 0;
+    const source = {
+        realPath: 'pack/img/coat.png',
+        async read() {
+            reads++;
+            return new Blob(['coat'], {type: 'image/png'});
+        },
+    };
+    const values = await Promise.all(Array.from({length: 30}, () =>
+        store.getImage('pack', 'current', 'skin', 'img/coat.png', source)));
+    expect(reads).toBe(1);
+    expect(conversions).toBe(1);
+    expect(values.every(value => value === 'data:image/png;base64,Y29hdA==')).toBe(true);
+    const record = await (await store.database()).get('imageStore', 'pack_current_skin_img/coat.png');
+    expect(record?.realPath).toBe(source.realPath);
+    expect(await createStore().getImage('pack', 'current', 'skin', 'img/coat.png', source)).toBe(values[0]);
+    expect(reads).toBe(1);
+});
+
+test('an unavailable image database still permits an offline archive read', async () => {
+    const store = createStore();
+    const open = spyOn(indexedDB, 'open').mockImplementation(() => {
+        throw new DOMException('Storage is disabled', 'SecurityError');
+    });
+    spies.push(open);
+    expect(await store.getImage('pack', 'current', 'skin', 'coat.png', {
+        realPath: 'coat.png',
+        async read() { return new Blob(['coat'], {type: 'image/png'}); },
+    })).toBe('data:image/png;base64,Y29hdA==');
 });
 
 test('unchanged warm cleanup does not open a Blob value cursor', async () => {
