@@ -8,6 +8,8 @@ Startup cleanup uses unique index keys instead of loading every cached image rec
 
 BSA 按需读取 IndexedDB 图片，并合并同一图片的并发请求。低内存设备使用 8 MiB 字符串缓存，其他设备使用 32 MiB；图片读取与转换并发为 2 或 6。预算不包含浏览器解码图片及 DOM 持有的 URL。新路径、直接 data/blob URL 和删除属性均可取消旧结果；首选图片不可用时继续尝试下一图包，暂时读取失败可以重试。启动清理只扫描图片分组的索引键，保留中断导入的恢复与清理能力。
 
+首次打开或图包版本变化时，目录型 ZIP 图包每批最多用 WebAssembly 解压 64 张小图，并核对解压后的字节数和 CRC32。其他条目以及无法运行 WASM 的环境继续使用现有的 ZIP 读取器。图包缓存命中时直接读取 IndexedDB，跳过 WASM 初始化和解压。
+
 ## Checks and builds
 
 Run from this submodule, with ModLoader's declaration and pack tools already built:
@@ -22,6 +24,14 @@ node ../../dist-insertTools/packModZip.js boot.json
 ```
 
 Webpack defaults to a minified production bundle without source maps. `corepack yarn run webpack:w` selects development mode and external source maps. Type declarations are still emitted during the build. Tests use Bun; `fake-indexeddb` is a development dependency and is not shipped in the mod.
+
+Rust 源码位于 `wasm/image-inflate/`。Webpack 将预编译的 `src/ImageInflate.wasm` 内嵌到插件，解压后双击 HTML 也能使用。修改 Rust 源码后，在本仓库根目录更新 WASM 文件再构建插件。
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo build --locked --release --target wasm32-unknown-unknown --manifest-path wasm/image-inflate/Cargo.toml
+cp .cache/image-inflate/wasm32-unknown-unknown/release/image_inflate.wasm src/ImageInflate.wasm
+```
 
 ## Reproducible comparison
 

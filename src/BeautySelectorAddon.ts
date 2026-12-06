@@ -36,6 +36,7 @@ import {StringTable} from "./GUI_StringTable/StringTable";
 import {CachedFileList, ModImageStore} from "./ModImageStore";
 import {CssReplacer} from "./CssReplacer";
 import {NodeMutationObserver} from "./NodeMutationObserver";
+import {ImageInflater, IMAGE_BATCH_SIZE} from "./ImageInflater";
 
 export function imgWrapBase64Url(fileName: string, base64: string) {
     let ext = extname(fileName);
@@ -146,6 +147,7 @@ export function getDirFromPath(path: string) {
 
 export class BeautySelectorAddon implements AddonPluginHookPointEx, BeautySelectorAddonInterface {
     private logger: LogWrapper;
+    private inflater?: Promise<ImageInflater | undefined>;
 
     constructor(
         public gSC2DataManager: SC2DataManager,
@@ -575,15 +577,28 @@ export class BeautySelectorAddon implements AddonPluginHookPointEx, BeautySelect
                         const streaming = await this.imageStore.initStreamingStorage(modName, modHash.toString(), type);
 
                         try {
-                            // Process images with streaming approach to minimize memory usage
+                            const inflater = await (this.inflater ??= ImageInflater.load());
+                            const decodedBefore = inflater?.decoded ?? 0;
+                            const pending: {path: string; realPath: string; file: JSZipObjectLikeReadOnlyInterface; mime: string}[] = [];
+                            const flush = async () => {
+                                if (!pending.length) return;
+                                const blobs = inflater?.decode(pending);
+                                for (const [index, image] of pending.entries()) {
+                                    try {
+                                        const blob = blobs?.[index] ?? this.withImageMimeType(image.realPath, await image.file.async('blob'));
+                                        await streaming.storeImage(image.path, image.realPath, blob);
+                                    } catch (error) {
+                                        console.warn(`[BeautySelectorAddon] Failed to process image: ${image.realPath}`, error);
+                                    }
+                                }
+                                pending.length = 0;
+                                await new Promise<void>(resolve => setTimeout(resolve, 0));
+                            };
                             const fileList = await traverseZipFolder(modZip.zip, L.imgDir, this.logger, {
                                 progressPercentStep: 10,
-                                onImageFound: async (imageInfo) => {
-                                    try {
-                                        await this.storeZipImageToIndexDB(streaming, imageInfo.pathInSpecialFolder!, imageInfo.pathInZip, imageInfo.file);
-                                    } catch (error) {
-                                        console.warn(`[BeautySelectorAddon] Failed to process image: ${imageInfo.pathInZip}`, error);
-                                    }
+                                onImageFound: async ({pathInZip, pathInSpecialFolder, file}) => {
+                                    pending.push({path: pathInSpecialFolder!, realPath: pathInZip, file, mime: this.getImageMimeType(pathInZip)});
+                                    if (pending.length >= IMAGE_BATCH_SIZE) await flush();
                                 },
                                 progressCallback: async (processedCount, totalCount) => {
                                     this.logger.log(`[BeautySelectorAddon] Cache file to IndexDB [${modName}] ...... [${processedCount}/${totalCount}]`);
@@ -595,8 +610,11 @@ export class BeautySelectorAddon implements AddonPluginHookPointEx, BeautySelect
                             this.logger.log(`[BeautySelectorAddon] fileList from streaming traverseZipFolder [${modName}] type[${type}] count[${fileList.length}]`);
 
 
-                            // Finalize the streaming storage
+                            await flush();
                             await streaming.finalize();
+                            if (inflater && inflater.decoded > decodedBefore) {
+                                this.logger.log(`[BeautySelectorAddon] WASM image batch [${modName}] [${inflater.decoded - decodedBefore}]`);
+                            }
 
                             // Also cache file list for compatibility
                             await this.cachedFileList.writeCachedFileList(modName, modHash.toString(), type, fileList.filter(T => T.isFile));

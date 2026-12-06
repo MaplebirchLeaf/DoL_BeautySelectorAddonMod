@@ -11,6 +11,7 @@
 #.pnp.*
 
 node_modules
+/.cache/
 dist
 img
 !img/.gitkeep

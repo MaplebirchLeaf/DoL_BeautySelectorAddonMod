@@ -1,0 +1,17 @@
+[package]
+name = "image-inflate"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+crc32fast = "1.5"
+miniz_oxide = "0.8.9"
+
+[profile.release]
+lto = true
+panic = "abort"
+strip = true
